@@ -35,8 +35,17 @@ def resolve_refs(spec: dict[str, Any]) -> dict[str, Any]:
     # Get the components/schemas section for reference resolution
     schemas = spec.get("components", {}).get("schemas", {})
 
-    def resolve_schema(obj: Any, visited: dict[str, int] | None = None) -> Any:
-        """Recursively resolve $ref in an object."""
+    def resolve_schema(
+        obj: Any,
+        visited: dict[str, int] | None = None,
+        parent_ref: str | None = None,
+        subtypes_of: str | None = None,
+    ) -> Any:
+        """Recursively resolve $ref in an object.
+
+        parent_ref is the schema that lists obj as a subtype; subtypes_of is the
+        schema obj is the body of.
+        """
         if visited is None:
             visited = {}
 
@@ -59,16 +68,26 @@ def resolve_refs(spec: dict[str, Any]) -> dict[str, Any]:
                 target = schemas[schema_name]
                 if depth == 1:
                     target = _without_subtypes(target)
+                # Listed under its parent, a subtype need not repeat the parent's fields:
+                # they already apply to the schema that holds the list.
+                if parent_ref:
+                    target = _without_inherited(target, parent_ref)
 
                 visited[ref_path] = depth + 1
-                resolved = resolve_schema(target, visited)
+                resolved = resolve_schema(target, visited, subtypes_of=ref_path)
                 visited[ref_path] = depth
                 return resolved
             else:
                 # Recursively process all values in the dict
                 result = {}
                 for key, value in obj.items():
-                    result[key] = resolve_schema(value, visited)
+                    if subtypes_of and key in _SUBTYPE_KEYS and isinstance(value, list):
+                        result[key] = [
+                            resolve_schema(member, visited, parent_ref=subtypes_of)
+                            for member in value
+                        ]
+                    else:
+                        result[key] = resolve_schema(value, visited)
                 return result
 
         elif isinstance(obj, list):
@@ -85,11 +104,27 @@ def resolve_refs(spec: dict[str, Any]) -> dict[str, Any]:
     return spec
 
 
+_SUBTYPE_KEYS = ("oneOf", "anyOf")
+
+
 def _without_subtypes(schema: dict[str, Any]) -> dict[str, Any]:
     return {
         key: value
         for key, value in schema.items()
-        if key not in ("oneOf", "anyOf", "discriminator")
+        if key not in (*_SUBTYPE_KEYS, "discriminator")
+    }
+
+
+def _without_inherited(schema: dict[str, Any], parent_ref: str) -> dict[str, Any]:
+    """Drop the allOf entry that extends parent_ref, and allOf itself if nothing is left."""
+    members = schema.get("allOf")
+    if not isinstance(members, list):
+        return schema
+    kept = [member for member in members if member != {"$ref": parent_ref}]
+    return {
+        key: kept if key == "allOf" else value
+        for key, value in schema.items()
+        if key != "allOf" or kept
     }
 
 

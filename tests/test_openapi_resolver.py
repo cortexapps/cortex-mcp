@@ -182,13 +182,107 @@ class TestOpenAPIResolver:
 
         schema = resolved["paths"]["/api/test"]["post"]["requestBody"]["content"]["application/json"]["schema"]
         assert "$ref" not in json.dumps(schema)
-        jq_parent, jq_own = schema["oneOf"][0]["allOf"]
-        # The subtype keeps the fields it inherits, but not the parent's list of subtypes
-        assert jq_parent["properties"]["type"] == {"type": "string"}
-        assert jq_parent["required"] == ["type"]
-        assert "oneOf" not in jq_parent
-        assert "discriminator" not in jq_parent
-        assert jq_own["properties"]["expression"] == {"type": "string"}
+        # The parent states the inherited fields once, so its subtypes list only their own
+        assert schema["properties"]["type"] == {"type": "string"}
+        assert schema["required"] == ["type"]
+        assert schema["oneOf"] == [
+            {
+                "type": "object",
+                "allOf": [{"type": "object", "properties": {"expression": {"type": "string"}}}],
+            },
+            {
+                "type": "object",
+                "allOf": [{"type": "object", "properties": {"url": {"type": "string"}}}],
+            },
+        ]
+
+    @staticmethod
+    def _resolved_body(name, schemas):
+        """Resolve a spec whose one request body is schema `name`, and return that body."""
+        ref = {"$ref": f"#/components/schemas/{name}"}
+        body = {"content": {"application/json": {"schema": ref}}}
+        spec = {
+            "paths": {"/api/test": {"post": {"requestBody": body}}},
+            "components": {"schemas": schemas},
+        }
+        resolved = resolve_refs(spec)["paths"]["/api/test"]["post"]["requestBody"]
+        return resolved["content"]["application/json"]["schema"]
+
+    JQ_OWN = {"type": "object", "properties": {"expression": {"type": "string"}}}
+    JQ = {"type": "object", "allOf": [{"$ref": "#/components/schemas/Action"}, JQ_OWN]}
+
+    def test_resolve_subtype_referenced_directly(self):
+        """Test that a subtype reached without its parent keeps the fields it inherits."""
+        schema = self._resolved_body("Action.JQ", {
+            "Action": {
+                "required": ["type"],
+                "type": "object",
+                "properties": {"type": {"type": "string"}},
+                "oneOf": [{"$ref": "#/components/schemas/Action.JQ"}],
+            },
+            "Action.JQ": self.JQ,
+        })
+
+        assert "$ref" not in json.dumps(schema)
+        parent, own = schema["allOf"]
+        assert parent["properties"]["type"] == {"type": "string"}
+        assert parent["required"] == ["type"]
+        assert own == self.JQ_OWN
+
+    def test_resolve_subtype_listed_inside_a_property(self):
+        """Test that a subtype listed by a property, not by its parent, keeps the parent's fields."""
+        schema = self._resolved_body("Action", {
+            "Action": {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string"},
+                    "next": {"oneOf": [{"$ref": "#/components/schemas/Action.JQ"}]},
+                },
+            },
+            "Action.JQ": self.JQ,
+        })
+
+        parent, own = schema["properties"]["next"]["oneOf"][0]["allOf"]
+        assert parent["properties"]["type"] == {"type": "string"}
+        assert own == self.JQ_OWN
+
+    def test_resolve_subtype_keeps_what_its_parent_does_not_state(self):
+        """Test that only the listing parent is dropped from a subtype's allOf."""
+        audited = {"type": "object", "properties": {"createdBy": {"type": "string"}}}
+        schema = self._resolved_body("Action", {
+            "Action": {
+                "type": "object",
+                "properties": {"type": {"type": "string"}},
+                "anyOf": [{"$ref": "#/components/schemas/Action.JQ"}],
+            },
+            "Audited": audited,
+            "Action.JQ": {
+                "allOf": [
+                    {"$ref": "#/components/schemas/Action"},
+                    {"$ref": "#/components/schemas/Audited"},
+                    self.JQ_OWN,
+                ],
+            },
+        })
+
+        assert schema["anyOf"] == [{"allOf": [audited, self.JQ_OWN]}]
+
+    def test_resolve_subtype_with_nothing_of_its_own(self):
+        """Test that a subtype adding no fields is left without an empty allOf."""
+        schema = self._resolved_body("Action", {
+            "Action": {
+                "type": "object",
+                "properties": {"type": {"type": "string"}},
+                "anyOf": [{"$ref": "#/components/schemas/Action.Noop"}],
+            },
+            "Action.Noop": {
+                "title": "NOOP",
+                "type": "object",
+                "allOf": [{"$ref": "#/components/schemas/Action"}],
+            },
+        })
+
+        assert schema["anyOf"] == [{"title": "NOOP", "type": "object"}]
 
     def test_resolve_refs_in_arrays(self):
         """Test resolving $refs inside arrays."""
